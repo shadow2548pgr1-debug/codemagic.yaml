@@ -61,6 +61,12 @@ workflows:
             fi
           done
 
+          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Installing Metal Toolchain..." | tee -a "$LOG_FILE"
+            xcodebuild -downloadComponent MetalToolchain 2>&1 | tee -a "$LOG_FILE" || sudo xcodebuild -downloadComponent MetalToolchain 2>&1 | tee -a "$LOG_FILE"
+          fi
+          xcrun -sdk iphoneos metal --version 2>&1 | tee -a "$LOG_FILE"
+
           {
             echo "=== Codemagic Runner Info ==="
             date -u
@@ -128,8 +134,8 @@ workflows:
             python3 -m pip install --break-system-packages --quiet -r "$REQ_FILE" 2>&1 | tee -a "$LOG_FILE" || true
           fi
 
-          if ! python3 -m pip install --break-system-packages lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"; then
-            python3 -m pip install lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"
+          if ! python3 -m pip install --break-system-packages pycryptodome pillow zstandard lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"; then
+            python3 -m pip install pycryptodome pillow zstandard lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"
           fi
 
           if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
@@ -138,7 +144,7 @@ workflows:
             fi
           fi
 
-          python3 -c "import sys, lz4.block, capstone, fontTools, zbic; print('Python modules OK:', sys.executable, sys.version.split()[0])" | tee -a "$LOG_FILE"
+          python3 -c "import sys, Crypto.Cipher, PIL, lz4.block, capstone, fontTools, zbic; print('Python modules OK:', sys.executable, sys.version.split()[0])" | tee -a "$LOG_FILE"
 
           {
             echo "=== Engine Source ==="
