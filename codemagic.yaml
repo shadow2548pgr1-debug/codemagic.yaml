@@ -1,0 +1,905 @@
+workflows:
+  build-storm4-30fps:
+    name: Build NARUTO STORM 4 (30 FPS Slim IPA + RomFS)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      groups:
+        - nxnative_secrets
+      vars:
+        DEFAULT_ENGINE_REPO: "https://github.com/seedds/nxnative"
+        TARGET_TITLE_ID: "01006CF00CF60000"
+      xcode: latest
+    scripts:
+      - name: Check environment, Xcode, keys, and tools
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          WORK_ROOT="$CM_BUILD_DIR/_work"
+          KEYS_DIR="$WORK_ROOT/keys"
+          STAGE_DIR="$WORK_ROOT/staged"
+          EXTRACT_DIR="$WORK_ROOT/extracted"
+          OUT_DIR="$CM_BUILD_DIR/outputs"
+          ENGINE_DIR="$WORK_ROOT/engine"
+          LOG_FILE="$CM_BUILD_DIR/build.log"
+          INFO_FILE="$CM_BUILD_DIR/repo_info.txt"
+
+          mkdir -p "$KEYS_DIR" "$STAGE_DIR" "$EXTRACT_DIR" "$OUT_DIR/collected" "$HOME/.switch"
+          : > "$LOG_FILE"
+          : > "$INFO_FILE"
+
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo 0)"
+
+          cat <<EOF >> "$CM_ENV"
+          WORK_ROOT=$WORK_ROOT
+          KEYS_DIR=$KEYS_DIR
+          STAGE_DIR=$STAGE_DIR
+          EXTRACT_DIR=$EXTRACT_DIR
+          OUT_DIR=$OUT_DIR
+          ENGINE_DIR=$ENGINE_DIR
+          LOG_FILE=$LOG_FILE
+          INFO_FILE=$INFO_FILE
+          SELECTED_IOS_SDK=$SDK_VER
+          EOF
+
+          MISSING_PKGS=""
+          command -v jq >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS jq"
+          command -v 7z >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS p7zip"
+          command -v xcodegen >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS xcodegen"
+          command -v glslangValidator >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS glslang"
+          if [ -n "$MISSING_PKGS" ]; then
+            echo "Installing missing tools:$MISSING_PKGS" | tee -a "$LOG_FILE"
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install $MISSING_PKGS 2>&1 | tee -a "$LOG_FILE"
+          fi
+
+          for tool in jq 7z xcodegen glslangValidator; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "[ERROR] ไม่พบคำสั่ง $tool หลังติดตั้งผ่าน Homebrew" | tee -a "$LOG_FILE"
+              exit 1
+            fi
+          done
+
+          {
+            echo "=== Codemagic Runner Info ==="
+            date -u
+            sw_vers || true
+            xcodebuild -version || true
+            echo "iphoneos SDK: $SDK_VER"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            python3 --version || true
+            xcodegen --version || true
+            glslangValidator --version || true
+            df -h "$CM_BUILD_DIR" || true
+            echo
+          } | tee -a "$INFO_FILE" "$LOG_FILE"
+
+          CLEAN_DRIVE="$(printf '%s' "${DRIVE_INPUT:-}" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+          if [ -z "$CLEAN_DRIVE" ]; then
+            echo "[ERROR] ยังไม่ได้ตั้งตัวแปร DRIVE_INPUT ในหน้า Environment variables (กลุ่ม nxnative_secrets)" | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
+          CLEAN_TOKEN="$(printf '%s' "${GDRIVE_ACCESS_TOKEN:-}" | tr -d '[:space:]')"
+          if [ -z "$CLEAN_TOKEN" ]; then
+            echo "[ERROR] ยังไม่ได้ตั้งตัวแปร GDRIVE_ACCESS_TOKEN (ya29.) ในหน้า Environment variables (กลุ่ม nxnative_secrets)" | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
+          if [ -n "${PROD_KEYS:-}" ]; then
+            printf '%s\n' "$PROD_KEYS" > "$KEYS_DIR/prod.keys"
+            cp -f "$KEYS_DIR/prod.keys" "$HOME/.switch/prod.keys"
+            echo "Loaded prod.keys from Codemagic Environment variable." | tee -a "$LOG_FILE"
+          else
+            echo "No PROD_KEYS variable set — will look for prod.keys inside Google Drive." | tee -a "$LOG_FILE"
+          fi
+
+          if [ -n "${TITLE_KEYS:-}" ]; then
+            printf '%s\n' "$TITLE_KEYS" > "$KEYS_DIR/title.keys"
+            cp -f "$KEYS_DIR/title.keys" "$HOME/.switch/title.keys"
+            echo "Loaded title.keys from Codemagic Environment variable." | tee -a "$LOG_FILE"
+          fi
+
+      - name: Clone nxnative engine and install Python dependencies
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          SELECTED_REPO="${ENGINE_REPO:-$DEFAULT_ENGINE_REPO}"
+          rm -rf "$ENGINE_DIR"
+          echo "Cloning $SELECTED_REPO ..." | tee -a "$LOG_FILE"
+          git clone --depth 1 "$SELECTED_REPO" "$ENGINE_DIR" 2>&1 | tee -a "$LOG_FILE"
+
+          FOUND_SCRIPT="$(find "$ENGINE_DIR" -maxdepth 4 -name 'build_ipa_from_nsp.py' -type f -size +100c | head -n 1 || true)"
+          if [ -z "$FOUND_SCRIPT" ]; then
+            echo "[ERROR] ไม่พบไฟล์ build_ipa_from_nsp.py ในรีโป $SELECTED_REPO" | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
+          cat <<EOF >> "$CM_ENV"
+          BUILD_SCRIPT=$FOUND_SCRIPT
+          ENGINE_ROOT=$ENGINE_DIR
+          EOF
+
+          REQ_FILE="$(find "$ENGINE_DIR" -maxdepth 3 -name 'requirements.txt' -type f | head -n 1 || true)"
+          if [ -n "$REQ_FILE" ]; then
+            python3 -m pip install --break-system-packages --quiet -r "$REQ_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+          fi
+
+          if ! python3 -m pip install --break-system-packages lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"; then
+            python3 -m pip install lz4 "capstone>=5,<6" fonttools zbic 2>&1 | tee -a "$LOG_FILE"
+          fi
+
+          if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
+            if ! python3 -m pip install --break-system-packages backports.zstd 2>&1 | tee -a "$LOG_FILE"; then
+              python3 -m pip install backports.zstd 2>&1 | tee -a "$LOG_FILE"
+            fi
+          fi
+
+          python3 -c "import sys, lz4.block, capstone, fontTools, zbic; print('Python modules OK:', sys.executable, sys.version.split()[0])" | tee -a "$LOG_FILE"
+
+          {
+            echo "=== Engine Source ==="
+            echo "Repo: $SELECTED_REPO"
+            echo "Commit: $(git -C "$ENGINE_DIR" log -1 --oneline || true)"
+            echo "Script: $FOUND_SCRIPT"
+            echo
+          } | tee -a "$INFO_FILE" "$LOG_FILE"
+
+      - name: Download game folder from Google Drive
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          python3 -u - <<'PY' | tee -a "$LOG_FILE"
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import unicodedata
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          drive_input = os.environ.get("DRIVE_INPUT", "").strip()
+          token = re.sub(r"\s+", "", os.environ.get("GDRIVE_ACCESS_TOKEN", ""))
+          stage_dir = os.environ["STAGE_DIR"]
+          keys_dir = os.environ["KEYS_DIR"]
+
+          FOLDER_MIME = "application/vnd.google-apps.folder"
+          SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+          ALLOWED_EXTS = (".nsp", ".xci", ".nsz", ".zip", ".7z", ".rar", ".keys")
+
+          def extract_drive_id(raw: str) -> str:
+              patterns = [
+                  r"/folders/([a-zA-Z0-9_-]+)",
+                  r"/file/d/([a-zA-Z0-9_-]+)",
+                  r"[?&]id=([a-zA-Z0-9_-]+)",
+                  r"^([a-zA-Z0-9_-]{10,})$",
+              ]
+              for pat in patterns:
+                  m = re.search(pat, raw)
+                  if m:
+                      return m.group(1)
+              return ""
+
+          def sanitize_name(name: str) -> str:
+              for ch in ("™", "®", "©"):
+                  name = name.replace(ch, "")
+              name = unicodedata.normalize("NFKC", name)
+              for ch in (":", "꞉", "∶", "˸", "：", "/"):
+                  name = name.replace(ch, "_")
+              name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name)
+              name = re.sub(r"\s+", " ", name).strip().rstrip(".")
+              return name or "unnamed"
+
+          def is_60fps_mod(name: str) -> bool:
+              low = name.strip().lower()
+              if low in ("mod", "mods"):
+                  return True
+              return bool(re.search(r"(60\s*[-_]?\s*fps|exefs_patches|fps[\s_\-]*mod)", low))
+
+          def api_get_json(url: str) -> dict:
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="replace")[:400]
+                  if exc.code == 401:
+                      print("[ERROR] Google Drive HTTP 401 — Token (ya29.) หมดอายุหรือไม่ถูกต้อง กรุณาอัปเดต GDRIVE_ACCESS_TOKEN ใหม่")
+                  elif exc.code == 403:
+                      print(f"[ERROR] Google Drive HTTP 403 — ไม่มีสิทธิ์เข้าถึงหรือ scope ไม่พอ: {body}")
+                  elif exc.code == 404:
+                      print("[ERROR] Google Drive HTTP 404 — ไม่พบโฟลเดอร์/ไฟล์ ID นี้ หรือบัญชีของ Token ยังไม่มีสิทธิ์เข้าถึง")
+                  else:
+                      print(f"[ERROR] Google Drive HTTP {exc.code}: {body}")
+                  sys.exit(1)
+
+          def download_media(file_id: str, dest_path: str) -> None:
+              media_url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media&supportsAllDrives=true"
+              os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+              res = subprocess.run(
+                  [
+                      "curl", "-sS", "-L",
+                      "--retry", "3", "--retry-delay", "5",
+                      "-H", f"Authorization: Bearer {token}",
+                      "-w", "%{http_code}",
+                      "-o", dest_path,
+                      media_url,
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              code = (res.stdout or "").strip()
+              if res.returncode != 0 or not code.isdigit() or int(code) >= 400:
+                  if os.path.exists(dest_path):
+                      os.remove(dest_path)
+                  print(f"[ERROR] ดาวน์โหลดไม่สำเร็จ (HTTP {code}, curl={res.returncode}): {res.stderr.strip()}")
+                  sys.exit(1)
+              size_mb = os.path.getsize(dest_path) / (1024 * 1024)
+              print(f"Downloaded: {os.path.basename(dest_path)} ({size_mb:.2f} MB)")
+
+          def unique_path(folder: str, filename: str) -> str:
+              base, ext = os.path.splitext(filename)
+              candidate = os.path.join(folder, filename)
+              idx = 1
+              while os.path.exists(candidate):
+                  candidate = os.path.join(folder, f"{base}_{idx}{ext}")
+                  idx += 1
+              return candidate
+
+          visited = set()
+
+          def fetch_item(item_id: str, local_dir: str, hint_name: str = "") -> None:
+              if item_id in visited:
+                  return
+              visited.add(item_id)
+
+              meta_url = (
+                  f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(item_id)}"
+                  "?fields=id,name,mimeType,size,shortcutDetails&supportsAllDrives=true"
+              )
+              meta = api_get_json(meta_url)
+              name = meta.get("name") or hint_name or item_id
+              mime = meta.get("mimeType", "")
+
+              if is_60fps_mod(name):
+                  print(f"Skip 60 FPS / mod item: {name}")
+                  return
+
+              if mime == SHORTCUT_MIME:
+                  target_id = (meta.get("shortcutDetails") or {}).get("targetId")
+                  if target_id:
+                      fetch_item(target_id, local_dir, name)
+                  return
+
+              if mime == FOLDER_MIME:
+                  sub_dir = os.path.join(local_dir, sanitize_name(name))
+                  os.makedirs(sub_dir, exist_ok=True)
+                  print(f"Enter folder: {name}")
+                  page_token = ""
+                  while True:
+                      params = {
+                          "q": f"'{item_id}' in parents and trashed = false",
+                          "fields": "nextPageToken,files(id,name,mimeType,size,shortcutDetails)",
+                          "pageSize": "100",
+                          "supportsAllDrives": "true",
+                          "includeItemsFromAllDrives": "true",
+                      }
+                      if page_token:
+                          params["pageToken"] = page_token
+                      list_url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+                      data = api_get_json(list_url)
+                      for child in data.get("files", []):
+                          cname = child.get("name", "")
+                          cmime = child.get("mimeType", "")
+                          cid = child.get("id", "")
+                          if not cid:
+                              continue
+                          if is_60fps_mod(cname):
+                              print(f"Skip 60 FPS / mod item: {cname}")
+                              continue
+                          if cmime == FOLDER_MIME or cmime == SHORTCUT_MIME:
+                              fetch_item(cid, sub_dir, cname)
+                          else:
+                              low = cname.lower()
+                              if low.endswith(ALLOWED_EXTS) or low in ("prod.keys", "title.keys"):
+                                  dest = unique_path(sub_dir, sanitize_name(cname))
+                                  download_media(cid, dest)
+                              else:
+                                  print(f"Skip non-build file: {cname}")
+                      page_token = data.get("nextPageToken", "")
+                      if not page_token:
+                          break
+              else:
+                  dest = unique_path(local_dir, sanitize_name(name))
+                  download_media(item_id, dest)
+
+          root_id = extract_drive_id(drive_input)
+          if not root_id:
+              print("[ERROR] ดึง Google Drive ID จากค่า DRIVE_INPUT ไม่ได้ กรุณาตรวจลิงก์โฟลเดอร์อีกครั้ง")
+              sys.exit(1)
+
+          print(f"Resolved Drive ID: {root_id}")
+          fetch_item(root_id, stage_dir)
+
+          home_switch = os.path.expanduser("~/.switch")
+          for key_name in ("prod.keys", "title.keys"):
+              target_key = os.path.join(keys_dir, key_name)
+              if os.path.exists(target_key) and os.path.getsize(target_key) > 0:
+                  continue
+              copied = False
+              for r, _, files in os.walk(stage_dir):
+                  for fn in files:
+                      if fn.lower() == key_name:
+                          src = os.path.join(r, fn)
+                          shutil.copy2(src, target_key)
+                          shutil.copy2(src, os.path.join(home_switch, key_name))
+                          print(f"Copied {key_name} from Google Drive ({os.path.getsize(src)} bytes)")
+                          copied = True
+                          break
+                  if copied:
+                      break
+          PY
+
+      - name: Classify staged NSP files
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          python3 -u - <<'PY' | tee -a "$LOG_FILE"
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import unicodedata
+
+          work_root = os.environ["WORK_ROOT"]
+          stage_dir = os.environ["STAGE_DIR"]
+          extract_dir = os.environ["EXTRACT_DIR"]
+          keys_dir = os.environ["KEYS_DIR"]
+          home_switch = os.path.expanduser("~/.switch")
+          target_base_id = os.environ.get("TARGET_TITLE_ID", "01006CF00CF60000").lower()
+
+          def sanitize_name(name: str) -> str:
+              for ch in ("™", "®", "©"):
+                  name = name.replace(ch, "")
+              name = unicodedata.normalize("NFKC", name)
+              for ch in (":", "꞉", "∶", "˸", "：", "/"):
+                  name = name.replace(ch, "_")
+              name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name)
+              name = re.sub(r"\s+", " ", name).strip().rstrip(".")
+              return name or "unnamed"
+
+          def is_60fps_path(path: str) -> bool:
+              parts = [p.strip().lower() for p in path.split(os.sep)]
+              for p in parts:
+                  if p in ("mod", "mods"):
+                      return True
+                  if re.search(r"(60\s*[-_]?\s*fps|exefs_patches|fps[\s_\-]*mod)", p):
+                      return True
+              return False
+
+          def find_game_files(roots):
+              found = []
+              for root in roots:
+                  for r, _, files in os.walk(root):
+                      for fn in files:
+                          full = os.path.join(r, fn)
+                          if is_60fps_path(full):
+                              continue
+                          if fn.lower().endswith((".nsp", ".xci")):
+                              found.append(full)
+              return sorted(found)
+
+          def parse_version(path: str) -> int:
+              m = re.search(r"\[v(\d+)\]", os.path.basename(path), re.IGNORECASE)
+              return int(m.group(1)) if m else -1
+
+          archives = []
+          for r, _, files in os.walk(stage_dir):
+              for fn in files:
+                  full = os.path.join(r, fn)
+                  if not is_60fps_path(full) and fn.lower().endswith((".zip", ".7z", ".rar")):
+                      archives.append(full)
+
+          game_files = find_game_files([stage_dir])
+          if not game_files and archives:
+              for arc in sorted(archives):
+                  print(f"Extracting archive: {os.path.basename(arc)}")
+                  sub = os.path.join(extract_dir, sanitize_name(os.path.splitext(os.path.basename(arc))[0]))
+                  os.makedirs(sub, exist_ok=True)
+                  res = subprocess.run(["7z", "x", "-y", f"-o{sub}", arc], capture_output=True, text=True)
+                  if res.returncode != 0:
+                      print(f"[ERROR] แตกไฟล์ {os.path.basename(arc)} ไม่สำเร็จ: {res.stderr[-400:]}")
+                      sys.exit(1)
+              game_files = find_game_files([stage_dir, extract_dir])
+
+          for key_name in ("prod.keys", "title.keys"):
+              target_key = os.path.join(keys_dir, key_name)
+              if os.path.exists(target_key) and os.path.getsize(target_key) > 0:
+                  continue
+              copied = False
+              for root in (stage_dir, extract_dir):
+                  for r, _, files in os.walk(root):
+                      for fn in files:
+                          if fn.lower() == key_name:
+                              src = os.path.join(r, fn)
+                              shutil.copy2(src, target_key)
+                              shutil.copy2(src, os.path.join(home_switch, key_name))
+                              copied = True
+                              break
+                      if copied:
+                          break
+                  if copied:
+                      break
+
+          prod_keys = os.path.join(keys_dir, "prod.keys")
+          title_keys = os.path.join(keys_dir, "title.keys")
+          if not (os.path.exists(prod_keys) and os.path.getsize(prod_keys) > 0):
+              print("[ERROR] ไม่พบไฟล์ prod.keys ทั้งใน Environment variables และในโฟลเดอร์ Google Drive")
+              sys.exit(1)
+
+          if not game_files:
+              print("[ERROR] ไม่พบไฟล์ .nsp หรือ .xci ในโฟลเดอร์ Google Drive")
+              sys.exit(1)
+
+          base_files, update_files, dlc_files = [], [], []
+          upd_id = target_base_id[:-3] + "800"
+
+          for path in game_files:
+              low = os.path.basename(path).lower()
+              parent_low = os.path.basename(os.path.dirname(path)).lower()
+              size_mb = os.path.getsize(path) / (1024 * 1024)
+              print(f"Staged: {os.path.basename(path)} ({size_mb:.2f} MB)")
+
+              if "dlc" in low or "aoc" in low or "dlc" in parent_low or "aoc" in parent_low:
+                  dlc_files.append(path)
+                  continue
+
+              m = re.search(r"\[([0-9a-f]{16})\]", low)
+              if m:
+                  tid = m.group(1)
+                  if tid == target_base_id:
+                      base_files.append(path)
+                  elif tid == upd_id or tid.endswith("800") or "upd" in low or "update" in low:
+                      update_files.append(path)
+                  elif tid[:12] == target_base_id[:12]:
+                      dlc_files.append(path)
+                  elif tid.endswith("000"):
+                      base_files.append(path)
+                  else:
+                      dlc_files.append(path)
+                  continue
+
+              if "upd" in low or "update" in low:
+                  update_files.append(path)
+              else:
+                  base_files.append(path)
+
+          if not base_files:
+              ranked = sorted(game_files, key=lambda p: os.path.getsize(p), reverse=True)
+              base_files = [ranked[0]]
+              update_files = [p for p in update_files if p != ranked[0]]
+              dlc_files = [p for p in dlc_files if p != ranked[0]]
+
+          base_file = sorted(base_files, key=lambda p: os.path.getsize(p), reverse=True)[0]
+          update_candidates = [p for p in update_files if p != base_file]
+          update_file = (
+              sorted(update_candidates, key=lambda p: (parse_version(p), os.path.basename(p)))[-1]
+              if update_candidates
+              else ""
+          )
+
+          used_paths = {base_file}
+          if update_file:
+              used_paths.add(update_file)
+          unique_dlcs = [p for p in sorted(dlc_files) if p not in used_paths]
+
+          manifest = {
+              "base": base_file,
+              "update": update_file,
+              "dlcs": unique_dlcs,
+              "prod_keys": prod_keys,
+              "title_keys": title_keys if (os.path.exists(title_keys) and os.path.getsize(title_keys) > 0) else "",
+          }
+          with open(os.path.join(work_root, "staged_manifest.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+          print(f"=== Classified Manifest (Base: 1, Update: {1 if update_file else 0}, DLCs: {len(unique_dlcs)}) ===")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Build Slim IPA + separate RomFS (30 FPS base)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          python3 -u - <<'PY' | tee -a "$LOG_FILE"
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import unicodedata
+
+          work_root = os.environ["WORK_ROOT"]
+          build_script = os.environ["BUILD_SCRIPT"]
+          out_dir = os.environ["OUT_DIR"]
+          engine_root = os.environ["ENGINE_ROOT"]
+
+          with open(os.path.join(work_root, "staged_manifest.json"), "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          def clean_filename(name: str) -> str:
+              base, ext = os.path.splitext(name)
+              for ch in ("™", "®", "©"):
+                  base = base.replace(ch, "")
+              base = unicodedata.normalize("NFKC", base)
+              for ch in (":", "꞉", "∶", "˸", "：", "/"):
+                  base = base.replace(ch, "_")
+              base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base)
+              base = re.sub(r"\s+", "_", base)
+              base = re.sub(r"_+", "_", base).strip("_")
+              return (base or "game") + ext.lower()
+
+          def link_or_copy(src: str, dst_dir: str) -> str:
+              dst = os.path.join(dst_dir, clean_filename(os.path.basename(src)))
+              base, ext = os.path.splitext(dst)
+              idx = 1
+              while os.path.exists(dst):
+                  dst = f"{base}_{idx}{ext}"
+                  idx += 1
+              try:
+                  os.link(src, dst)
+              except OSError:
+                  shutil.copy2(src, dst)
+              return dst
+
+          def patch_objc_sdk27_available(src: str):
+              n = len(src)
+              out = []
+              patches = []
+
+              def skip_ws_and_comments(idx: int) -> int:
+                  while idx < n:
+                      if src[idx].isspace():
+                          idx += 1
+                      elif src.startswith("//", idx):
+                          nl = src.find("\n", idx)
+                          idx = n if nl == -1 else nl + 1
+                      elif src.startswith("/*", idx):
+                          end = src.find("*/", idx + 2)
+                          idx = n if end == -1 else end + 2
+                      else:
+                          break
+                  return idx
+
+              def skip_string_or_char(idx: int) -> int:
+                  quote = src[idx]
+                  idx += 1
+                  while idx < n:
+                      if src[idx] == "\\":
+                          idx += 2
+                      elif src[idx] == quote:
+                          return idx + 1
+                      else:
+                          idx += 1
+                  return n
+
+              def skip_balanced(idx: int, open_ch: str, close_ch: str) -> int:
+                  depth = 0
+                  while idx < n:
+                      ch = src[idx]
+                      if src.startswith("//", idx):
+                          nl = src.find("\n", idx)
+                          idx = n if nl == -1 else nl + 1
+                      elif src.startswith("/*", idx):
+                          end = src.find("*/", idx + 2)
+                          idx = n if end == -1 else end + 2
+                      elif ch in ('"', "'"):
+                          idx = skip_string_or_char(idx)
+                      elif ch == open_ch:
+                          depth += 1
+                          idx += 1
+                      elif ch == close_ch:
+                          depth -= 1
+                          idx += 1
+                          if depth == 0:
+                              return idx
+                      else:
+                          idx += 1
+                  return n
+
+              def match_word(idx: int, word: str) -> bool:
+                  if not src.startswith(word, idx):
+                      return False
+                  before_ok = idx == 0 or not (src[idx - 1].isalnum() or src[idx - 1] == "_")
+                  end = idx + len(word)
+                  after_ok = end >= n or not (src[end].isalnum() or src[end] == "_")
+                  return before_ok and after_ok
+
+              def skip_stmt(idx: int) -> int:
+                  idx = skip_ws_and_comments(idx)
+                  if idx >= n:
+                      return n
+                  if src[idx] == "{":
+                      return skip_balanced(idx, "{", "}")
+                  if match_word(idx, "if"):
+                      j = skip_ws_and_comments(idx + 2)
+                      if j < n and src[j] == "(":
+                          j = skip_balanced(j, "(", ")")
+                          j = skip_stmt(j)
+                          k = skip_ws_and_comments(j)
+                          if match_word(k, "else"):
+                              j = skip_stmt(k + 4)
+                          return j
+                  while idx < n:
+                      ch = src[idx]
+                      if src.startswith("//", idx):
+                          nl = src.find("\n", idx)
+                          idx = n if nl == -1 else nl + 1
+                      elif src.startswith("/*", idx):
+                          end = src.find("*/", idx + 2)
+                          idx = n if end == -1 else end + 2
+                      elif ch in ('"', "'"):
+                          idx = skip_string_or_char(idx)
+                      elif ch == "(":
+                          idx = skip_balanced(idx, "(", ")")
+                      elif ch == "[":
+                          idx = skip_balanced(idx, "[", "]")
+                      elif ch == "{":
+                          idx = skip_balanced(idx, "{", "}")
+                      elif ch == ";":
+                          return idx + 1
+                      else:
+                          idx += 1
+                  return n
+
+              i = 0
+              last = 0
+              while i < n:
+                  ch = src[i]
+                  if src.startswith("//", i):
+                      nl = src.find("\n", i)
+                      i = n if nl == -1 else nl + 1
+                      continue
+                  if src.startswith("/*", i):
+                      end = src.find("*/", i + 2)
+                      i = n if end == -1 else end + 2
+                      continue
+                  if ch in ('"', "'"):
+                      i = skip_string_or_char(i)
+                      continue
+
+                  if match_word(i, "if"):
+                      j = skip_ws_and_comments(i + 2)
+                      if j < n and src[j] == "(":
+                          cond_end = skip_balanced(j, "(", ")")
+                          cond_str = src[j:cond_end]
+                          if (
+                              "@available" in cond_str
+                              and re.search(r"\b(?:macOS|iOS|iPadOS)\s+27(?:\.\d+)?\b", cond_str, re.IGNORECASE)
+                              and not re.search(r"!\s*@available", cond_str)
+                          ):
+                              stmt_end = skip_stmt(cond_end)
+                              patches.append(src.count("\n", 0, i) + 1)
+                              out.append(src[last:i])
+                              out.append("if (0) {} /* bypassed SDK 27.0 */")
+                              last = stmt_end
+                              i = stmt_end
+                              continue
+                  i += 1
+
+              out.append(src[last:])
+              return "".join(out), patches
+
+          game_dir = os.path.join(work_root, "input_game")
+          shutil.rmtree(game_dir, ignore_errors=True)
+          os.makedirs(game_dir, exist_ok=True)
+
+          link_or_copy(manifest["base"], game_dir)
+          if manifest.get("update"):
+              link_or_copy(manifest["update"], game_dir)
+          for dlc in manifest.get("dlcs") or []:
+              link_or_copy(dlc, game_dir)
+
+          help_res = subprocess.run(["python3", build_script, "--help"], capture_output=True, text=True)
+          help_text = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
+          flags = set(re.findall(r"(?<!\w)(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z])(?=[=\s,/]|$)", help_text))
+
+          cmd = ["python3", build_script, game_dir]
+          if "--keys" in flags:
+              cmd.extend(["--keys", manifest["prod_keys"]])
+          elif "-k" in flags:
+              cmd.extend(["-k", manifest["prod_keys"]])
+
+          if "--out" in flags:
+              cmd.extend(["--out", out_dir])
+          elif "-o" in flags:
+              cmd.extend(["-o", out_dir])
+
+          if "--romfs" in flags:
+              cmd.extend(["--romfs", "separate"])
+
+          # ถ้า Codemagic มี Xcode 27+ จะบิลด์แบบ Native แท้ทันที (ไม่แพตช์)
+          # แต่ถ้าต่ำกว่า 27.0 จะปลดล็อก SDK check + MetalFX ให้อัตโนมัติ
+          sdk_str = os.environ.get("SELECTED_IOS_SDK", "0")
+          sdk_ver = tuple(int(x) for x in re.findall(r"\d+", sdk_str)) or (0,)
+          if sdk_ver >= (27, 0):
+              print(f"Native iphoneos SDK {sdk_str} detected — building with native Xcode 27+ (no SDK bypass needed).")
+          else:
+              print(f"[WARNING] iphoneos SDK {sdk_str} (< 27.0) — applying automatic SDK 27.0 compatibility patch.")
+              if "--allow-other-metal" in flags:
+                  cmd.append("--allow-other-metal")
+
+              mtlf_27_props = (
+                  "reactiveMaskTextureUsage", "reactiveMaskTextureFormat",
+                  "reactiveMaskTextureEnabled", "isReactiveMaskTextureEnabled",
+                  "reactiveMaskTexture", "colorContentOffsetX", "colorContentOffsetY",
+                  "depthContentOffsetX", "depthContentOffsetY",
+                  "motionContentOffsetX", "motionContentOffsetY",
+                  "reactiveMaskContentOffsetX", "reactiveMaskContentOffsetY",
+                  "outputOffsetX", "outputOffsetY",
+              )
+              prop_assign_re = re.compile(
+                  r"\b[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(mtlf_27_props) + r")\s*=[^;]+;"
+              )
+
+              for root, _, files in os.walk(engine_root):
+                  for fn in files:
+                      fpath = os.path.join(root, fn)
+                      if fn.endswith(".py"):
+                          with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                              src = fh.read()
+                          new_src = src
+                          if re.search(r"^[ \t]*def\s+check_sdk_version\s*\(", new_src, flags=re.MULTILINE):
+                              new_src = re.sub(
+                                  r"(^[ \t]*def\s+check_sdk_version\s*\([^)]*\)\s*:\s*\r?\n)",
+                                  r"\1    return  # bypassed\n",
+                                  new_src,
+                                  flags=re.MULTILINE,
+                              )
+                          new_src = re.sub(
+                              r"""(\bMIN_(?:SDK|XCODE)_VERSION\s*=\s*['"])27(?:\.\d+)?(['"])""",
+                              r"\g<1>26.0\g<2>",
+                              new_src,
+                          )
+                          if new_src != src:
+                              compile(new_src, fpath, "exec")
+                              with open(fpath, "w", encoding="utf-8") as fh:
+                                  fh.write(new_src)
+                              print(f"Patched Xcode check: {fpath}")
+                      elif fn.endswith((".m", ".mm", ".h", ".c", ".cpp")):
+                          with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                              src = fh.read()
+                          if "@available" not in src and not any(p in src for p in mtlf_27_props):
+                              continue
+                          new_src, patches = patch_objc_sdk27_available(src)
+                          if any(p in new_src for p in mtlf_27_props):
+                              new_src, _ = prop_assign_re.subn("(void)0;", new_src)
+                          if new_src != src:
+                              with open(fpath, "w", encoding="utf-8") as fh:
+                                  fh.write(new_src)
+                              print(f"Patched ObjC SDK 27.0: {fpath} ({len(patches)} blocks)")
+
+          print("=== Executing Build Command ===")
+          print(" ".join(cmd))
+
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+          assert proc.stdout is not None
+          for line in proc.stdout:
+              print(line, end="", flush=True)
+          rc = proc.wait()
+          if rc != 0:
+              print(f"[ERROR] build_ipa_from_nsp.py failed with exit code {rc}")
+              sys.exit(rc)
+          PY
+
+      - name: Collect outputs and upload RomFS.img to Gofile.io
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          COLLECTED="$OUT_DIR/collected"
+          mkdir -p "$COLLECTED"
+
+          while IFS= read -r -d '' f; do
+            dest="$COLLECTED/$(basename "$f")"
+            if [ "$f" != "$dest" ]; then
+              mv -f "$f" "$dest"
+            fi
+          done < <(find "$OUT_DIR" "$WORK_ROOT/input_game" "$ENGINE_ROOT" -maxdepth 8 -type f \( -iname '*.ipa' -o -iname '*romfs*.img' -o -iname '*.romfs' -o -iname 'aoc.zip' -o \( -iname '*.img' -size +50M \) \) -not -path "$COLLECTED/*" -print0 2>/dev/null || true)
+
+          {
+            echo "Game: NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO"
+            echo "Title ID: $TARGET_TITLE_ID"
+            echo "Profile: 30 FPS Base (60 FPS mods excluded)"
+            echo "Build Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "iphoneos SDK: $SELECTED_IOS_SDK"
+            echo
+            echo "=== Collected Output Files ==="
+            for item in "$COLLECTED"/*; do
+              [ -f "$item" ] || continue
+              size_h="$(du -h "$item" | awk '{print $1}')"
+              hash="$(shasum -a 256 "$item" | awk '{print $1}')"
+              echo "- $(basename "$item") | Size: $size_h | SHA256: $hash"
+            done
+          } | tee "$COLLECTED/preset_info.txt" | tee -a "$LOG_FILE"
+
+          python3 -u - <<'PY' | tee -a "$LOG_FILE"
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          collected = os.path.join(os.environ["OUT_DIR"], "collected")
+          targets = []
+          for fn in sorted(os.listdir(collected)):
+              low = fn.lower()
+              if low.endswith((".img", ".romfs")) or low == "aoc.zip":
+                  targets.append(os.path.join(collected, fn))
+
+          if not targets:
+              print("[WARNING] ไม่พบไฟล์ RomFS.img หรือ aoc.zip สำหรับอัปโหลด")
+              raise SystemExit(0)
+
+          def get_upload_urls():
+              urls = ["https://upload.gofile.io/uploadfile"]
+              try:
+                  with urllib.request.urlopen("https://api.gofile.io/servers", timeout=30) as resp:
+                      srv_data = json.loads(resp.read().decode("utf-8"))
+                  for s in (srv_data.get("data") or {}).get("servers") or []:
+                      name = s.get("name")
+                      if name:
+                          urls.append(f"https://{name}.gofile.io/contents/uploadfile")
+              except Exception:
+                  pass
+              return urls
+
+          upload_urls = get_upload_urls()
+          print("=== Gofile.io Download Links ===")
+          for path in targets:
+              dl = ""
+              last_resp = ""
+              for u in upload_urls:
+                  print(f"Uploading {os.path.basename(path)} to {u} ...")
+                  res = subprocess.run(
+                      ["curl", "-sS", "--max-time", "3600", "-F", f"file=@{path}", u],
+                      capture_output=True,
+                      text=True,
+                  )
+                  last_resp = (res.stdout or "")[:200]
+                  try:
+                      out = json.loads(res.stdout)
+                      dl = (out.get("data") or {}).get("downloadPage", "")
+                  except Exception:
+                      dl = ""
+                  if dl:
+                      break
+              if dl:
+                  line = f"DOWNLOAD {os.path.basename(path)} => {dl}"
+                  print(line)
+                  with open(os.path.join(collected, "preset_info.txt"), "a", encoding="utf-8") as pf:
+                      pf.write("\n" + line + "\n")
+              else:
+                  print(f"[WARNING] อัปโหลด {os.path.basename(path)} ไม่สำเร็จ: {last_resp}")
+          PY
+
+    artifacts:
+      - outputs/collected/*.ipa
+      - outputs/collected/preset_info.txt
+      - build.log
+      - repo_info.txt
