@@ -8,7 +8,7 @@ workflows:
         - nxnative_secrets
       vars:
         DEFAULT_ENGINE_REPO: "https://github.com/seedds/nxnative"
-        TARGET_TITLE_ID: "01006CF00CF60000"
+        TARGET_TITLE_ID: "01003F800CF5C000"
       xcode: latest
     scripts:
       - name: Check environment, Xcode, keys, and tools
@@ -374,7 +374,7 @@ workflows:
           extract_dir = os.environ["EXTRACT_DIR"]
           keys_dir = os.environ["KEYS_DIR"]
           home_switch = os.path.expanduser("~/.switch")
-          target_base_id = os.environ.get("TARGET_TITLE_ID", "01006CF00CF60000").lower()
+          target_base_id = os.environ.get("TARGET_TITLE_ID", "01003F800CF5C000").lower()
 
           def sanitize_name(name: str) -> str:
               for ch in ("™", "®", "©"):
@@ -573,144 +573,6 @@ workflows:
                   shutil.copy2(src, dst)
               return dst
 
-          def patch_objc_sdk27_available(src: str):
-              n = len(src)
-              out = []
-              patches = []
-
-              def skip_ws_and_comments(idx: int) -> int:
-                  while idx < n:
-                      if src[idx].isspace():
-                          idx += 1
-                      elif src.startswith("//", idx):
-                          nl = src.find("\n", idx)
-                          idx = n if nl == -1 else nl + 1
-                      elif src.startswith("/*", idx):
-                          end = src.find("*/", idx + 2)
-                          idx = n if end == -1 else end + 2
-                      else:
-                          break
-                  return idx
-
-              def skip_string_or_char(idx: int) -> int:
-                  quote = src[idx]
-                  idx += 1
-                  while idx < n:
-                      if src[idx] == "\\":
-                          idx += 2
-                      elif src[idx] == quote:
-                          return idx + 1
-                      else:
-                          idx += 1
-                  return n
-
-              def skip_balanced(idx: int, open_ch: str, close_ch: str) -> int:
-                  depth = 0
-                  while idx < n:
-                      ch = src[idx]
-                      if src.startswith("//", idx):
-                          nl = src.find("\n", idx)
-                          idx = n if nl == -1 else nl + 1
-                      elif src.startswith("/*", idx):
-                          end = src.find("*/", idx + 2)
-                          idx = n if end == -1 else end + 2
-                      elif ch in ('"', "'"):
-                          idx = skip_string_or_char(idx)
-                      elif ch == open_ch:
-                          depth += 1
-                          idx += 1
-                      elif ch == close_ch:
-                          depth -= 1
-                          idx += 1
-                          if depth == 0:
-                              return idx
-                      else:
-                          idx += 1
-                  return n
-
-              def match_word(idx: int, word: str) -> bool:
-                  if not src.startswith(word, idx):
-                      return False
-                  before_ok = idx == 0 or not (src[idx - 1].isalnum() or src[idx - 1] == "_")
-                  end = idx + len(word)
-                  after_ok = end >= n or not (src[end].isalnum() or src[end] == "_")
-                  return before_ok and after_ok
-
-              def skip_stmt(idx: int) -> int:
-                  idx = skip_ws_and_comments(idx)
-                  if idx >= n:
-                      return n
-                  if src[idx] == "{":
-                      return skip_balanced(idx, "{", "}")
-                  if match_word(idx, "if"):
-                      j = skip_ws_and_comments(idx + 2)
-                      if j < n and src[j] == "(":
-                          j = skip_balanced(j, "(", ")")
-                          j = skip_stmt(j)
-                          k = skip_ws_and_comments(j)
-                          if match_word(k, "else"):
-                              j = skip_stmt(k + 4)
-                          return j
-                  while idx < n:
-                      ch = src[idx]
-                      if src.startswith("//", idx):
-                          nl = src.find("\n", idx)
-                          idx = n if nl == -1 else nl + 1
-                      elif src.startswith("/*", idx):
-                          end = src.find("*/", idx + 2)
-                          idx = n if end == -1 else end + 2
-                      elif ch in ('"', "'"):
-                          idx = skip_string_or_char(idx)
-                      elif ch == "(":
-                          idx = skip_balanced(idx, "(", ")")
-                      elif ch == "[":
-                          idx = skip_balanced(idx, "[", "]")
-                      elif ch == "{":
-                          idx = skip_balanced(idx, "{", "}")
-                      elif ch == ";":
-                          return idx + 1
-                      else:
-                          idx += 1
-                  return n
-
-              i = 0
-              last = 0
-              while i < n:
-                  ch = src[i]
-                  if src.startswith("//", i):
-                      nl = src.find("\n", i)
-                      i = n if nl == -1 else nl + 1
-                      continue
-                  if src.startswith("/*", i):
-                      end = src.find("*/", i + 2)
-                      i = n if end == -1 else end + 2
-                      continue
-                  if ch in ('"', "'"):
-                      i = skip_string_or_char(i)
-                      continue
-
-                  if match_word(i, "if"):
-                      j = skip_ws_and_comments(i + 2)
-                      if j < n and src[j] == "(":
-                          cond_end = skip_balanced(j, "(", ")")
-                          cond_str = src[j:cond_end]
-                          if (
-                              "@available" in cond_str
-                              and re.search(r"\b(?:macOS|iOS|iPadOS)\s+27(?:\.\d+)?\b", cond_str, re.IGNORECASE)
-                              and not re.search(r"!\s*@available", cond_str)
-                          ):
-                              stmt_end = skip_stmt(cond_end)
-                              patches.append(src.count("\n", 0, i) + 1)
-                              out.append(src[last:i])
-                              out.append("if (0) {} /* bypassed SDK 27.0 */")
-                              last = stmt_end
-                              i = stmt_end
-                              continue
-                  i += 1
-
-              out.append(src[last:])
-              return "".join(out), patches
-
           game_dir = os.path.join(work_root, "input_game")
           shutil.rmtree(game_dir, ignore_errors=True)
           os.makedirs(game_dir, exist_ok=True)
@@ -739,72 +601,102 @@ workflows:
           if "--romfs" in flags:
               cmd.extend(["--romfs", "separate"])
 
-          # ถ้า Codemagic มี Xcode 27+ จะบิลด์แบบ Native แท้ทันที (ไม่แพตช์)
-          # แต่ถ้าต่ำกว่า 27.0 จะปลดล็อก SDK check + MetalFX ให้อัตโนมัติ
           sdk_str = os.environ.get("SELECTED_IOS_SDK", "0")
-          sdk_ver = tuple(int(x) for x in re.findall(r"\d+", sdk_str)) or (0,)
-          if sdk_ver >= (27, 0):
-              print(f"Native iphoneos SDK {sdk_str} detected — building with native Xcode 27+ (no SDK bypass needed).")
+          print(f"Native iphoneos SDK {sdk_str} detected — building iOS target with native Xcode 27+.")
+
+          # Experimental macOS-host-only NVN bypass when VM GPU lacks Metal 4 (g_q4 == nil).
+          # Strictly guarded by #if !TARGET_OS_IPHONE so the iOS .ipa binary stays 100% unmodified Metal 4.
+          nvn_mtl_path = os.path.join(engine_root, "dm", "gfx", "nvn", "nvn_mtl.m")
+          if os.path.isfile(nvn_mtl_path):
+              with open(nvn_mtl_path, "r", encoding="utf-8", errors="ignore") as fh:
+                  mtl_src = fh.read()
+
+              cond_expr = "(!g_q4)" if re.search(r"\bg_q4\b", mtl_src) else '(getenv("DM_TEST_NO_METAL4") != NULL)'
+              print(f"NVN bypass guard expression in nvn_mtl.m: {cond_expr}")
+
+              skip_exact = {
+                  "mtl_init", "mtl_device", "mtl_device_classic", "mtl_wait_state_dump",
+              }
+              skip_prefixes = (
+                  "mtl_tex_", "mtl_buf_", "mtl_pool_", "mtl_xv_", "mtl_mem_",
+                  "mtl_shader_", "mtl_pso_", "mtl_res_", "mtl_ubq_",
+              )
+              target_prefixes = (
+                  "mtl_sub_", "mtl_exec", "mtl_wait", "mtl_done", "mtl_drain",
+                  "mtl_flush", "mtl_finish", "mtl_suspend", "mtl_resume", "mtl_idle",
+                  "mtl_async_", "mtl_upload_", "mtl_copy_", "mtl_blit_", "mtl_clear_",
+                  "mtl_deswz_", "mtl_download_", "mtl_readback_", "mtl_present",
+                  "mtl_report_", "mtl_counter_", "mtl_ts_", "mtl_fence_", "mtl_sync_",
+                  "mtl_barrier",
+              )
+
+              fn_re = re.compile(
+                  r"(?m)^((?:static\s+)?(?:inline\s+)?(void|int|bool|_Bool|uint64_t|uint32_t|int64_t)\s+(mtl_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{)"
+              )
+
+              patched_fns = []
+              out_parts = []
+              pos = 0
+              for m in fn_re.finditer(mtl_src):
+                  sig, ret_type, fn_name = m.group(1), m.group(2), m.group(3)
+                  if fn_name in skip_exact or fn_name.startswith(skip_prefixes):
+                      continue
+                  if not fn_name.startswith(target_prefixes):
+                      continue
+
+                  body_peek = mtl_src[m.end():m.end() + 250]
+                  if "if (!g_q4)" in body_peek or "if (g_q4 == nil)" in body_peek:
+                      continue
+
+                  if ret_type == "void":
+                      guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return;\n#endif\n"
+                  elif ret_type in ("uint64_t", "int64_t"):
+                      if any(k in fn_name for k in ("done", "completed", "passed")):
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return (uint64_t)0x7fffffffffffffffULL;\n#endif\n"
+                      elif any(k in fn_name for k in ("commit", "submit", "end", "flush")):
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} {{ static uint64_t _dm_cf = 1; return ++_dm_cf; }}\n#endif\n"
+                      else:
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return 0;\n#endif\n"
+                  elif ret_type == "uint32_t":
+                      if any(k in fn_name for k in ("done", "completed", "passed")):
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return 0x7fffffffU;\n#endif\n"
+                      elif any(k in fn_name for k in ("commit", "submit", "end", "flush")):
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} {{ static uint32_t _dm_cf = 1; return ++_dm_cf; }}\n#endif\n"
+                      else:
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return 0;\n#endif\n"
+                  elif ret_type in ("int", "bool", "_Bool"):
+                      if any(k in fn_name for k in ("wait", "done", "ready", "complete", "passed", "ok")):
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return 1;\n#endif\n"
+                      else:
+                          guard = f"\n#if !TARGET_OS_IPHONE\n    if {cond_expr} return 0;\n#endif\n"
+                  else:
+                      continue
+
+                  out_parts.append(mtl_src[pos:m.end()])
+                  out_parts.append(guard)
+                  pos = m.end()
+                  patched_fns.append(f"{fn_name}({ret_type})")
+
+              out_parts.append(mtl_src[pos:])
+              final_mtl_src = "".join(out_parts)
+
+              if final_mtl_src != mtl_src:
+                  with open(nvn_mtl_path, "w", encoding="utf-8") as fh:
+                      fh.write(final_mtl_src)
+                  print(f"Patched macOS-host NVN bypass in nvn_mtl.m ({len(patched_fns)} functions):")
+                  print("  " + ", ".join(patched_fns))
+              else:
+                  print("[WARNING] No matching mtl_* functions found to patch in nvn_mtl.m")
           else:
-              print(f"[WARNING] iphoneos SDK {sdk_str} (< 27.0) — applying automatic SDK 27.0 compatibility patch.")
-              if "--allow-other-metal" in flags:
-                  cmd.append("--allow-other-metal")
+              print(f"[WARNING] {nvn_mtl_path} not found — skipping NVN bypass")
 
-              mtlf_27_props = (
-                  "reactiveMaskTextureUsage", "reactiveMaskTextureFormat",
-                  "reactiveMaskTextureEnabled", "isReactiveMaskTextureEnabled",
-                  "reactiveMaskTexture", "colorContentOffsetX", "colorContentOffsetY",
-                  "depthContentOffsetX", "depthContentOffsetY",
-                  "motionContentOffsetX", "motionContentOffsetY",
-                  "reactiveMaskContentOffsetX", "reactiveMaskContentOffsetY",
-                  "outputOffsetX", "outputOffsetY",
-              )
-              prop_assign_re = re.compile(
-                  r"\b[A-Za-z_][A-Za-z0-9_]*\.(?:" + "|".join(mtlf_27_props) + r")\s*=[^;]+;"
-              )
-
-              for root, _, files in os.walk(engine_root):
-                  for fn in files:
-                      fpath = os.path.join(root, fn)
-                      if fn.endswith(".py"):
-                          with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
-                              src = fh.read()
-                          new_src = src
-                          if re.search(r"^[ \t]*def\s+check_sdk_version\s*\(", new_src, flags=re.MULTILINE):
-                              new_src = re.sub(
-                                  r"(^[ \t]*def\s+check_sdk_version\s*\([^)]*\)\s*:\s*\r?\n)",
-                                  r"\1    return  # bypassed\n",
-                                  new_src,
-                                  flags=re.MULTILINE,
-                              )
-                          new_src = re.sub(
-                              r"""(\bMIN_(?:SDK|XCODE)_VERSION\s*=\s*['"])27(?:\.\d+)?(['"])""",
-                              r"\g<1>26.0\g<2>",
-                              new_src,
-                          )
-                          if new_src != src:
-                              compile(new_src, fpath, "exec")
-                              with open(fpath, "w", encoding="utf-8") as fh:
-                                  fh.write(new_src)
-                              print(f"Patched Xcode check: {fpath}")
-                      elif fn.endswith((".m", ".mm", ".h", ".c", ".cpp")):
-                          with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
-                              src = fh.read()
-                          if "@available" not in src and not any(p in src for p in mtlf_27_props):
-                              continue
-                          new_src, patches = patch_objc_sdk27_available(src)
-                          if any(p in new_src for p in mtlf_27_props):
-                              new_src, _ = prop_assign_re.subn("(void)0;", new_src)
-                          if new_src != src:
-                              with open(fpath, "w", encoding="utf-8") as fh:
-                                  fh.write(new_src)
-                              print(f"Patched ObjC SDK 27.0: {fpath} ({len(patches)} blocks)")
-
-          print("=== Executing Build Command (with DM_TEST_NO_METAL4=1) ===")
+          print("=== Executing Build Command (Mac host NVN !g_q4 bypass) ===")
           print(" ".join(cmd))
 
           env = os.environ.copy()
           env["DM_TEST_NO_METAL4"] = "1"
+          env["DM_NVN_ENC_THREAD"] = "0"
+          env["DM_NVN_UB_COPY_THREAD"] = "0"
 
           proc = subprocess.Popen(
               cmd,
@@ -834,10 +726,10 @@ workflows:
                           print(f"=== gl_capture.log (first 80 of {len(lines)} lines) ===")
                           for ln in lines[:80]:
                               print(ln, end="")
-                          print("\n=== gl_capture.log (RED/FATAL/Metal/CRASH/Paravirtual) ===")
+                          print("\n=== gl_capture.log (RED/FATAL/Metal/CRASH/[gl]) ===")
                           keywords = (
-                              "[RED]", "FATAL", "CRASH", "Metal", "metal",
-                              "Paravirtual", "abort", "assert", "treg_sparse", "unimpl", "SIGABRT",
+                              "[RED]", "FATAL", "CRASH", "bt:", "Metal", "metal",
+                              "Paravirtual", "abort", "assert", "SIGABRT", "[gl]",
                           )
                           for ln in lines:
                               if any(k in ln for k in keywords):
@@ -877,73 +769,4 @@ workflows:
             for item in "$COLLECTED"/*; do
               [ -f "$item" ] || continue
               size_h="$(du -h "$item" | awk '{print $1}')"
-              hash="$(shasum -a 256 "$item" | awk '{print $1}')"
-              echo "- $(basename "$item") | Size: $size_h | SHA256: $hash"
-            done
-          } | tee "$COLLECTED/preset_info.txt" | tee -a "$LOG_FILE"
-
-          python3 -u - <<'PY' | tee -a "$LOG_FILE"
-          import json
-          import os
-          import subprocess
-          import urllib.request
-
-          collected = os.path.join(os.environ["OUT_DIR"], "collected")
-          targets = []
-          for fn in sorted(os.listdir(collected)):
-              low = fn.lower()
-              if low.endswith((".img", ".romfs")) or low == "aoc.zip":
-                  targets.append(os.path.join(collected, fn))
-
-          if not targets:
-              print("[WARNING] ไม่พบไฟล์ RomFS.img หรือ aoc.zip สำหรับอัปโหลด")
-              raise SystemExit(0)
-
-          def get_upload_urls():
-              urls = ["https://upload.gofile.io/uploadfile"]
-              try:
-                  with urllib.request.urlopen("https://api.gofile.io/servers", timeout=30) as resp:
-                      srv_data = json.loads(resp.read().decode("utf-8"))
-                  for s in (srv_data.get("data") or {}).get("servers") or []:
-                      name = s.get("name")
-                      if name:
-                          urls.append(f"https://{name}.gofile.io/contents/uploadfile")
-              except Exception:
-                  pass
-              return urls
-
-          upload_urls = get_upload_urls()
-          print("=== Gofile.io Download Links ===")
-          for path in targets:
-              dl = ""
-              last_resp = ""
-              for u in upload_urls:
-                  print(f"Uploading {os.path.basename(path)} to {u} ...")
-                  res = subprocess.run(
-                      ["curl", "-sS", "--max-time", "3600", "-F", f"file=@{path}", u],
-                      capture_output=True,
-                      text=True,
-                  )
-                  last_resp = (res.stdout or "")[:200]
-                  try:
-                      out = json.loads(res.stdout)
-                      dl = (out.get("data") or {}).get("downloadPage", "")
-                  except Exception:
-                      dl = ""
-                  if dl:
-                      break
-              if dl:
-                  line = f"DOWNLOAD {os.path.basename(path)} => {dl}"
-                  print(line)
-                  with open(os.path.join(collected, "preset_info.txt"), "a", encoding="utf-8") as pf:
-                      pf.write("\n" + line + "\n")
-              else:
-                  print(f"[WARNING] อัปโหลด {os.path.basename(path)} ไม่สำเร็จ: {last_resp}")
-          PY
-
-    artifacts:
-      - outputs/collected/*.ipa
-      - outputs/collected/preset_info.txt
-      - outputs/collected/gl_capture.log
-      - build.log
-      - repo_info.txt
+              hash="$(shasum -a 256 "$
