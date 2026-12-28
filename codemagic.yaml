@@ -604,8 +604,6 @@ workflows:
           sdk_str = os.environ.get("SELECTED_IOS_SDK", "0")
           print(f"Native iphoneos SDK {sdk_str} detected — building iOS target with native Xcode 27+.")
 
-          # Experimental macOS-host-only NVN bypass when VM GPU lacks Metal 4 (g_q4 == nil).
-          # Strictly guarded by #if !TARGET_OS_IPHONE so the iOS .ipa binary stays 100% unmodified Metal 4.
           nvn_mtl_path = os.path.join(engine_root, "dm", "gfx", "nvn", "nvn_mtl.m")
           if os.path.isfile(nvn_mtl_path):
               with open(nvn_mtl_path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -723,17 +721,8 @@ workflows:
                           print(f"\n=== Found gl_capture.log: {glog} ===")
                           with open(glog, "r", encoding="utf-8", errors="ignore") as fh:
                               lines = fh.readlines()
-                          print(f"=== gl_capture.log (first 80 of {len(lines)} lines) ===")
-                          for ln in lines[:80]:
+                          for ln in lines[-40:]:
                               print(ln, end="")
-                          print("\n=== gl_capture.log (RED/FATAL/Metal/CRASH/[gl]) ===")
-                          keywords = (
-                              "[RED]", "FATAL", "CRASH", "bt:", "Metal", "metal",
-                              "Paravirtual", "abort", "assert", "SIGABRT", "[gl]",
-                          )
-                          for ln in lines:
-                              if any(k in ln for k in keywords):
-                                  print(ln, end="")
                           shutil.copy2(glog, os.path.join(collected_dir, "gl_capture.log"))
                           break
                   if found_glog:
@@ -751,22 +740,82 @@ workflows:
           COLLECTED="$OUT_DIR/collected"
           mkdir -p "$COLLECTED"
 
-          while IFS= read -r -d '' f; do
-            dest="$COLLECTED/$(basename "$f")"
-            if [ "$f" != "$dest" ]; then
-              mv -f "$f" "$dest"
-            fi
-          done < <(find "$OUT_DIR" "$WORK_ROOT/input_game" "$ENGINE_ROOT" -maxdepth 8 -type f \( -iname '*.ipa' -o -iname '*romfs*.img' -o -iname '*.romfs' -o -iname 'aoc.zip' -o \( -iname '*.img' -size +50M \) \) -not -path "$COLLECTED/*" -print0 2>/dev/null || true)
+          python3 -u - <<'PY' | tee -a "$LOG_FILE"
+          import hashlib, json, os, shutil, subprocess
 
-          {
-            echo "Game: NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO"
-            echo "Title ID: $TARGET_TITLE_ID"
-            echo "Profile: 30 FPS Base (60 FPS mods excluded)"
-            echo "Build Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
-            echo "iphoneos SDK: $SELECTED_IOS_SDK"
-            echo
-            echo "=== Collected Output Files ==="
-            for item in "$COLLECTED"/*; do
-              [ -f "$item" ] || continue
-              size_h="$(du -h "$item" | awk '{print $1}')"
-              hash="$(shasum -a 256 "$
+          out_dir = os.environ["OUT_DIR"]
+          work_root = os.environ["WORK_ROOT"]
+          engine_root = os.environ["ENGINE_ROOT"]
+          target_id = os.environ.get("TARGET_TITLE_ID", "01003F800CF5C000")
+          sdk_ver = os.environ.get("SELECTED_IOS_SDK", "0")
+          collected = os.path.join(out_dir, "collected")
+          os.makedirs(collected, exist_ok=True)
+
+          moved = []
+          for root_dir in (out_dir, os.path.join(work_root, "input_game"), engine_root):
+              if not os.path.isdir(root_dir):
+                  continue
+              for r, dirs, files in os.walk(root_dir):
+                  dirs[:] = [d for d in dirs if os.path.join(r, d) != collected]
+                  for fn in files:
+                      low = fn.lower()
+                      full = os.path.join(r, fn)
+                      sz = os.path.getsize(full)
+                      if (
+                          low.endswith((".ipa", ".romfs"))
+                          or ("romfs" in low and low.endswith(".img"))
+                          or low == "aoc.zip"
+                          or (low.endswith(".img") and sz > 50 * 1024 * 1024)
+                      ):
+                          dst = os.path.join(collected, fn)
+                          if full != dst:
+                              shutil.move(full, dst)
+                          moved.append((fn, sz))
+
+          info_lines = [
+              "Game: NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO",
+              f"Title ID: {target_id}",
+              "Profile: 30 FPS Base (60 FPS mods excluded)",
+              f"iphoneos SDK: {sdk_ver}",
+              "=== Collected Output Files ===",
+          ]
+          for fn in sorted(os.listdir(collected)):
+              p = os.path.join(collected, fn)
+              if not os.path.isfile(p):
+                  continue
+              sz = os.path.getsize(p)
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              info_lines.append(f"- {fn} | Bytes: {sz} | SHA256: {h.hexdigest()}")
+
+          targets = [
+              os.path.join(collected, fn)
+              for fn in sorted(os.listdir(collected))
+              if fn.lower().endswith((".img", ".romfs")) or fn.lower() == "aoc.zip"
+          ]
+          for p in targets:
+              res = subprocess.run(
+                  ["curl", "-sS", "--max-time", "3600", "-F", f"file=@{p}", "https://upload.gofile.io/uploadfile"],
+                  capture_output=True,
+                  text=True,
+              )
+              try:
+                  url = (json.loads(res.stdout).get("data") or {}).get("downloadPage", "")
+              except Exception:
+                  url = ""
+              line = f"UPLOAD {os.path.basename(p)} => {url or res.stdout[:160]}"
+              print(line)
+              info_lines.append(line)
+
+          with open(os.path.join(collected, "preset_info.txt"), "w", encoding="utf-8") as pf:
+              pf.write("\n".join(info_lines) + "\n")
+          PY
+
+    artifacts:
+      - outputs/collected/*.ipa
+      - outputs/collected/preset_info.txt
+      - outputs/collected/gl_capture.log
+      - build.log
+      - repo_info.txt
