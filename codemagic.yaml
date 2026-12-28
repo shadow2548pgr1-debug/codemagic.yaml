@@ -772,6 +772,11 @@ workflows:
                               shutil.move(full, dst)
                           moved.append((fn, sz))
 
+          ipa_path = os.path.join(collected, "NarutoShippudenUltimateNinjaStorm4RoadToBoruto.ipa")
+          if not os.path.isfile(ipa_path) or os.path.getsize(ipa_path) < 1024 * 1024:
+              sz = os.path.getsize(ipa_path) if os.path.isfile(ipa_path) else 0
+              print(f"[WARNING] IPA missing or unusually small ({sz} bytes)")
+
           info_lines = [
               "Game: NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO",
               f"Title ID: {target_id}",
