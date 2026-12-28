@@ -800,16 +800,53 @@ workflows:
                                   fh.write(new_src)
                               print(f"Patched ObjC SDK 27.0: {fpath} ({len(patches)} blocks)")
 
-          print("=== Executing Build Command ===")
+          print("=== Executing Build Command (with DM_TEST_NO_METAL4=1) ===")
           print(" ".join(cmd))
 
-          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+          env = os.environ.copy()
+          env["DM_TEST_NO_METAL4"] = "1"
+
+          proc = subprocess.Popen(
+              cmd,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              bufsize=1,
+              env=env,
+          )
           assert proc.stdout is not None
           for line in proc.stdout:
               print(line, end="", flush=True)
           rc = proc.wait()
+
           if rc != 0:
-              print(f"[ERROR] build_ipa_from_nsp.py failed with exit code {rc}")
+              collected_dir = os.path.join(out_dir, "collected")
+              os.makedirs(collected_dir, exist_ok=True)
+              found_glog = False
+              for search_root in (game_dir, out_dir):
+                  for root, _, files in os.walk(search_root):
+                      if "gl_capture.log" in files:
+                          glog = os.path.join(root, "gl_capture.log")
+                          found_glog = True
+                          print(f"\n=== Found gl_capture.log: {glog} ===")
+                          with open(glog, "r", encoding="utf-8", errors="ignore") as fh:
+                              lines = fh.readlines()
+                          print(f"=== gl_capture.log (first 80 of {len(lines)} lines) ===")
+                          for ln in lines[:80]:
+                              print(ln, end="")
+                          print("\n=== gl_capture.log (RED/FATAL/Metal/CRASH/Paravirtual) ===")
+                          keywords = (
+                              "[RED]", "FATAL", "CRASH", "Metal", "metal",
+                              "Paravirtual", "abort", "assert", "treg_sparse", "unimpl", "SIGABRT",
+                          )
+                          for ln in lines:
+                              if any(k in ln for k in keywords):
+                                  print(ln, end="")
+                          shutil.copy2(glog, os.path.join(collected_dir, "gl_capture.log"))
+                          break
+                  if found_glog:
+                      break
+              print(f"\n[ERROR] build_ipa_from_nsp.py failed with exit code {rc}")
               sys.exit(rc)
           PY
 
@@ -907,5 +944,6 @@ workflows:
     artifacts:
       - outputs/collected/*.ipa
       - outputs/collected/preset_info.txt
+      - outputs/collected/gl_capture.log
       - build.log
       - repo_info.txt
